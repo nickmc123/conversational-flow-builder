@@ -53,7 +53,7 @@ app.post('/api/human-assistance/ask', async (req, res) => {
     response: null
   });
 
-  // Create Google Chat message
+  // Create Google Chat message with interactive button
   const chatMessage = {
     cardsV2: [{
       cardId: questionId,
@@ -80,14 +80,6 @@ app.post('/api/human-assistance/ask', async (req, res) => {
             }]
           },
           {
-            header: "💬 How to Respond",
-            widgets: [{
-              textParagraph: {
-                text: `Reply in this thread with the answer, then run:\n\`\`\`\ncurl -X POST "YOUR_RAILWAY_URL/api/human-assistance/respond" \\\n  -H "Content-Type: application/json" \\\n  -d '{\"question_id\": \"${questionId}\", \"response_text\": \"YOUR ANSWER\", \"user_name\": \"YOUR NAME\"}'\n\`\`\``
-              }
-            }]
-          },
-          {
             widgets: [{
               decoratedText: {
                 topLabel: "⚠️ Urgent - Customer Waiting",
@@ -95,6 +87,27 @@ app.post('/api/human-assistance/ask', async (req, res) => {
                 startIcon: {
                   knownIcon: "CLOCK"
                 }
+              }
+            }]
+          },
+          {
+            widgets: [{
+              buttonList: {
+                buttons: [{
+                  text: "📝 Respond to Customer",
+                  onClick: {
+                    action: {
+                      function: "openResponseDialog",
+                      parameters: [{
+                        key: "question_id",
+                        value: questionId
+                      }, {
+                        key: "question",
+                        value: question
+                      }]
+                    }
+                  }
+                }]
               }
             }]
           }
@@ -262,6 +275,176 @@ app.get('/api/human-assistance/pending', (req, res) => {
 });
 
 /**
+ * Endpoint 5: Handle Google Chat card interactions
+ * Called when user clicks the "Respond to Customer" button
+ */
+app.post('/api/google-chat/interaction', async (req, res) => {
+  const event = req.body;
+
+  console.log('📬 Received Google Chat event:', JSON.stringify(event, null, 2));
+
+  // Handle different event types
+  if (event.type === 'CARD_CLICKED') {
+    const action = event.action;
+
+    if (action.actionMethodName === 'openResponseDialog') {
+      const questionId = action.parameters.find(p => p.key === 'question_id')?.value;
+      const question = action.parameters.find(p => p.key === 'question')?.value;
+
+      // Return dialog card
+      return res.json({
+        actionResponse: {
+          type: 'DIALOG',
+          dialogAction: {
+            dialog: {
+              body: {
+                sections: [{
+                  header: "Respond to Customer Question",
+                  widgets: [
+                    {
+                      textParagraph: {
+                        text: `<b>Question:</b> ${question}`
+                      }
+                    },
+                    {
+                      textInput: {
+                        name: "response_text",
+                        label: "Your Response",
+                        type: "MULTIPLE_LINE",
+                        hintText: "Type your answer here. The agent will speak this to the customer."
+                      }
+                    },
+                    {
+                      textInput: {
+                        name: "user_name",
+                        label: "Your Name",
+                        type: "SINGLE_LINE",
+                        hintText: "e.g., Mike (Customer Service)"
+                      }
+                    },
+                    {
+                      buttonList: {
+                        buttons: [{
+                          text: "Send Response",
+                          onClick: {
+                            action: {
+                              function: "submitResponse",
+                              parameters: [{
+                                key: "question_id",
+                                value: questionId
+                              }]
+                            }
+                          }
+                        }]
+                      }
+                    }
+                  ]
+                }]
+              }
+            }
+          }
+        }
+      });
+    }
+
+    if (action.actionMethodName === 'submitResponse') {
+      const questionId = action.parameters.find(p => p.key === 'question_id')?.value;
+      const responseText = action.formInputs?.response_text?.stringInputs?.value?.[0];
+      const userName = action.formInputs?.user_name?.stringInputs?.value?.[0];
+
+      if (!responseText || !userName) {
+        return res.json({
+          actionResponse: {
+            type: 'DIALOG',
+            dialogAction: {
+              actionStatus: {
+                statusCode: 'INVALID_ARGUMENT',
+                userFacingMessage: 'Please fill in both your response and your name.'
+              }
+            }
+          }
+        });
+      }
+
+      // Save the response
+      const question = pendingQuestions.get(questionId);
+
+      if (!question) {
+        return res.json({
+          actionResponse: {
+            type: 'DIALOG',
+            dialogAction: {
+              actionStatus: {
+                statusCode: 'NOT_FOUND',
+                userFacingMessage: 'Question not found or already answered.'
+              }
+            }
+          }
+        });
+      }
+
+      if (question.status === 'answered') {
+        return res.json({
+          actionResponse: {
+            type: 'DIALOG',
+            dialogAction: {
+              actionStatus: {
+                statusCode: 'ALREADY_EXISTS',
+                userFacingMessage: 'This question has already been answered.'
+              }
+            }
+          }
+        });
+      }
+
+      // Update question with response
+      question.status = 'answered';
+      question.response = responseText;
+      question.responded_by = userName;
+      question.responded_at = new Date();
+
+      const responseTime = Math.round((question.responded_at - question.asked_at) / 1000);
+      console.log(`✅ Response recorded for ${questionId} by ${userName} in ${responseTime}s`);
+
+      // Send confirmation back to Google Chat
+      const confirmMessage = {
+        text: `✅ *Response Sent to Customer*\n\n` +
+              `Question: "${question.question}"\n` +
+              `Your Response: "${responseText}"\n` +
+              `Responded by: ${userName}\n` +
+              `Response time: ${responseTime} seconds`
+      };
+
+      try {
+        await fetch(GOOGLE_CHAT_WEBHOOK, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(confirmMessage)
+        });
+      } catch (error) {
+        console.error('Error sending confirmation:', error);
+      }
+
+      // Return success
+      return res.json({
+        actionResponse: {
+          type: 'DIALOG',
+          dialogAction: {
+            actionStatus: {
+              statusCode: 'OK',
+              userFacingMessage: `✅ Response sent! The agent will relay your answer to ${question.customer_name || 'the customer'}.`
+            }
+          }
+        }
+      });
+    }
+  }
+
+  // Default response for unhandled events
+  res.json({});
+});
+
+/**
  * Health check
  */
 app.get('/health', (req, res) => {
@@ -293,7 +476,8 @@ app.listen(PORT, () => {
   console.log(`\nEndpoints:`);
   console.log(`  POST /api/human-assistance/ask - Agent requests help`);
   console.log(`  GET  /api/human-assistance/poll/:id - Agent polls for response`);
-  console.log(`  POST /api/human-assistance/respond - Team sends response`);
+  console.log(`  POST /api/human-assistance/respond - Team sends response (API)`);
+  console.log(`  POST /api/google-chat/interaction - Google Chat button handler`);
   console.log(`  GET  /api/human-assistance/pending - View pending questions`);
   console.log(`  GET  /health - Health check\n`);
 });
