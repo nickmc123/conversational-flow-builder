@@ -1,0 +1,31 @@
+{
+  "name": "retell-human-assistance-api",
+  "version": "1.0.0",
+  "description": "Real-time human assistance API for Retell AI agents via Google Chat",
+  "main": "human-assistance-api.js",
+  "scripts": {
+    "start": "node human-assistance-api.js",
+    "dev": "nodemon human-assistance-api.js",
+    "test": "curl localhost:3000/health"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "node-fetch": "^2.7.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yourusername/conversational-flow-builder"
+  },
+  "keywords": [
+    "retell-ai",
+    "google-chat",
+    "human-in-the-loop",
+    "voice-agent"
+  ]
+}
