@@ -284,15 +284,32 @@ app.post('/api/google-chat/interaction', async (req, res) => {
   console.log('📬 Received Google Chat event:', JSON.stringify(event, null, 2));
 
   // Handle different event types
-  if (event.type === 'CARD_CLICKED') {
-    const action = event.action;
+  // Google Chat sends events with common.invokedFunction for card button clicks
+  const invokedFunction = event.common?.invokedFunction || event.action?.actionMethodName;
+  const parameters = event.common?.parameters || event.action?.parameters || {};
 
-    if (action.actionMethodName === 'openResponseDialog') {
-      const questionId = action.parameters.find(p => p.key === 'question_id')?.value;
-      const question = action.parameters.find(p => p.key === 'question')?.value;
+  console.log('🔍 Invoked function:', invokedFunction);
+  console.log('🔍 Parameters:', parameters);
 
-      // Return dialog card
-      return res.json({
+  // Handle opening the response dialog
+  if (invokedFunction === 'openResponseDialog') {
+    // Extract parameters from either format
+    let questionId, question;
+
+    if (event.common?.parameters) {
+      // New format: parameters is an object
+      questionId = event.common.parameters.question_id;
+      question = event.common.parameters.question;
+    } else if (event.action?.parameters) {
+      // Old format: parameters is an array
+      questionId = event.action.parameters.find(p => p.key === 'question_id')?.value;
+      question = event.action.parameters.find(p => p.key === 'question')?.value;
+    }
+
+    console.log('📝 Opening dialog for question:', questionId);
+
+    // Return dialog card
+    return res.json({
         actionResponse: {
           type: 'DIALOG',
           dialogAction: {
@@ -345,99 +362,112 @@ app.post('/api/google-chat/interaction', async (req, res) => {
           }
         }
       });
+  }
+
+  // Handle form submission
+  if (invokedFunction === 'submitResponse') {
+    // Extract parameters from either format
+    let questionId, responseText, userName;
+
+    if (event.common?.parameters) {
+      // New format
+      questionId = event.common.parameters.question_id;
+      responseText = event.common.formInputs?.response_text?.stringInputs?.value?.[0];
+      userName = event.common.formInputs?.user_name?.stringInputs?.value?.[0];
+    } else if (event.action) {
+      // Old format
+      questionId = event.action.parameters.find(p => p.key === 'question_id')?.value;
+      responseText = event.action.formInputs?.response_text?.stringInputs?.value?.[0];
+      userName = event.action.formInputs?.user_name?.stringInputs?.value?.[0];
     }
 
-    if (action.actionMethodName === 'submitResponse') {
-      const questionId = action.parameters.find(p => p.key === 'question_id')?.value;
-      const responseText = action.formInputs?.response_text?.stringInputs?.value?.[0];
-      const userName = action.formInputs?.user_name?.stringInputs?.value?.[0];
+    console.log('📨 Submitting response for question:', questionId);
 
-      if (!responseText || !userName) {
-        return res.json({
-          actionResponse: {
-            type: 'DIALOG',
-            dialogAction: {
-              actionStatus: {
-                statusCode: 'INVALID_ARGUMENT',
-                userFacingMessage: 'Please fill in both your response and your name.'
-              }
-            }
-          }
-        });
-      }
-
-      // Save the response
-      const question = pendingQuestions.get(questionId);
-
-      if (!question) {
-        return res.json({
-          actionResponse: {
-            type: 'DIALOG',
-            dialogAction: {
-              actionStatus: {
-                statusCode: 'NOT_FOUND',
-                userFacingMessage: 'Question not found or already answered.'
-              }
-            }
-          }
-        });
-      }
-
-      if (question.status === 'answered') {
-        return res.json({
-          actionResponse: {
-            type: 'DIALOG',
-            dialogAction: {
-              actionStatus: {
-                statusCode: 'ALREADY_EXISTS',
-                userFacingMessage: 'This question has already been answered.'
-              }
-            }
-          }
-        });
-      }
-
-      // Update question with response
-      question.status = 'answered';
-      question.response = responseText;
-      question.responded_by = userName;
-      question.responded_at = new Date();
-
-      const responseTime = Math.round((question.responded_at - question.asked_at) / 1000);
-      console.log(`✅ Response recorded for ${questionId} by ${userName} in ${responseTime}s`);
-
-      // Send confirmation back to Google Chat
-      const confirmMessage = {
-        text: `✅ *Response Sent to Customer*\n\n` +
-              `Question: "${question.question}"\n` +
-              `Your Response: "${responseText}"\n` +
-              `Responded by: ${userName}\n` +
-              `Response time: ${responseTime} seconds`
-      };
-
-      try {
-        await fetch(GOOGLE_CHAT_WEBHOOK, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(confirmMessage)
-        });
-      } catch (error) {
-        console.error('Error sending confirmation:', error);
-      }
-
-      // Return success
+    if (!responseText || !userName) {
       return res.json({
         actionResponse: {
           type: 'DIALOG',
           dialogAction: {
             actionStatus: {
-              statusCode: 'OK',
-              userFacingMessage: `✅ Response sent! The agent will relay your answer to ${question.customer_name || 'the customer'}.`
+              statusCode: 'INVALID_ARGUMENT',
+              userFacingMessage: 'Please fill in both your response and your name.'
             }
           }
         }
       });
     }
+
+    // Save the response
+    const question = pendingQuestions.get(questionId);
+
+    if (!question) {
+      return res.json({
+        actionResponse: {
+          type: 'DIALOG',
+          dialogAction: {
+            actionStatus: {
+              statusCode: 'NOT_FOUND',
+              userFacingMessage: 'Question not found or already answered.'
+            }
+          }
+        }
+      });
+    }
+
+    if (question.status === 'answered') {
+      return res.json({
+        actionResponse: {
+          type: 'DIALOG',
+          dialogAction: {
+            actionStatus: {
+              statusCode: 'ALREADY_EXISTS',
+              userFacingMessage: 'This question has already been answered.'
+            }
+          }
+        }
+      });
+    }
+
+    // Update question with response
+    question.status = 'answered';
+    question.response = responseText;
+    question.responded_by = userName;
+    question.responded_at = new Date();
+
+    const responseTime = Math.round((question.responded_at - question.asked_at) / 1000);
+    console.log(`✅ Response recorded for ${questionId} by ${userName} in ${responseTime}s`);
+
+    // Send confirmation back to Google Chat
+    const confirmMessage = {
+      text: `✅ *Response Sent to Customer*\n\n` +
+            `Question: "${question.question}"\n` +
+            `Your Response: "${responseText}"\n` +
+            `Responded by: ${userName}\n` +
+            `Response time: ${responseTime} seconds`
+    };
+
+    try {
+      await fetch(GOOGLE_CHAT_WEBHOOK, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(confirmMessage)
+      });
+    } catch (error) {
+      console.error('Error sending confirmation:', error);
+    }
+
+    // Return success
+    return res.json({
+      actionResponse: {
+        type: 'DIALOG',
+        dialogAction: {
+          actionStatus: {
+            statusCode: 'OK',
+            userFacingMessage: `✅ Response sent! The agent will relay your answer to ${question.customer_name || 'the customer'}.`
+          }
+        }
+      }
+    });
   }
 
   // Default response for unhandled events
