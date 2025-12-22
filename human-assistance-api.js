@@ -283,6 +283,19 @@ app.post('/api/google-chat/interaction', async (req, res) => {
 
   console.log('📬 Received Google Chat event:', JSON.stringify(event, null, 2));
 
+  // Send event to webhook for debugging
+  try {
+    await fetch(GOOGLE_CHAT_WEBHOOK, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: `🔍 DEBUG - Received event:\n\`\`\`\n${JSON.stringify(event, null, 2).substring(0, 1000)}\n\`\`\``
+      })
+    });
+  } catch (err) {
+    console.error('Debug post failed:', err);
+  }
+
   // Handle different event types
   // Google Chat sends events with common.invokedFunction for card button clicks
   const invokedFunction = event.common?.invokedFunction || event.action?.actionMethodName;
