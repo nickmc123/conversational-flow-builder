@@ -1,113 +1,270 @@
 /**
- * Real-time Human Assistance API
+ * Real-time Human Assistance API with Transfer Support
  *
- * Allows Retell AI agent to request help from humans via Google Chat
- * during a live call and get responses back in real-time.
+ * Features:
+ * - Quick transfer to CS button (818-992-5100)
+ * - Custom transfer number option
+ * - Duplicate response prevention
+ * - Real-time card updates
  *
  * Deploy to Railway: railway up
  */
 
 const express = require('express');
 const fetch = require('node-fetch');
+const path = require('path');
 const app = express();
 
 app.use(express.json());
+app.use(express.static('public'));
 
 // In-memory store for pending questions (use Redis in production)
 const pendingQuestions = new Map();
 
 // Configuration
 const GOOGLE_CHAT_WEBHOOK = process.env.GOOGLE_CHAT_WEBHOOK_URL;
-const RESPONSE_TIMEOUT_MS = 45000; // 45 seconds max wait
+const RESPONSE_TIMEOUT_MS = 360000; // 6 minutes max wait
+const DEFAULT_CS_NUMBER = "+18189925100"; // Customer Service main line
 
 // Generate unique question ID
 function generateQuestionId() {
   return `q_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 }
 
-/**
- * Endpoint 1: Agent posts question to Google Chat
- * Called by Retell agent when it needs help
- */
-app.post('/api/human-assistance/ask', async (req, res) => {
+// Validate phone number (E.164 format)
+function validatePhoneNumber(number) {
+  // Remove spaces and dashes
+  number = number.replace(/[\s-]/g, '');
+
+  // Must be E.164 format: +1XXXXXXXXXX
+  const e164Pattern = /^\+1[2-9][0-9]{9}$/;
+
+  if (!e164Pattern.test(number)) {
+    return {
+      valid: false,
+      error: "Phone number must be in E.164 format: +1XXXXXXXXXX (e.g., +18189925100)"
+    };
+  }
+
+  return { valid: true };
+}
+
+// Create Google Chat card with transfer options
+function createQuestionCard(questionData, questionId, responseUrl) {
   const {
     question,
     customer_name,
     customer_phone,
-    call_id,
-    context
-  } = req.body;
-
-  // Generate unique ID for this question
-  const questionId = generateQuestionId();
-
-  // Store question with pending status
-  pendingQuestions.set(questionId, {
-    question,
-    customer_name,
-    customer_phone,
-    call_id,
+    pkg_code2,
+    vac_id,
     context,
-    status: 'pending',
-    asked_at: new Date(),
-    response: null
-  });
+    call_id
+  } = questionData;
 
-  // Create Google Chat message with interactive button
-  const chatMessage = {
+  return {
     cardsV2: [{
-      cardId: questionId,
+      cardId: `question_${questionId}`,
       card: {
         header: {
-          title: "🆘 Agent Needs Help - LIVE CALL",
-          subtitle: `Customer: ${customer_name || 'Unknown'} | ${customer_phone || 'No phone'}`
+          title: "🔔 New Customer Question",
+          subtitle: `From: ${customer_name || 'Unknown'} (${customer_phone || 'No phone'}) | Call: ${call_id || 'N/A'}`
         },
         sections: [
           {
-            header: "❓ Customer Question",
-            widgets: [{
-              textParagraph: {
-                text: `<b>"${question}"</b>`
-              }
-            }]
-          },
-          {
-            header: "📋 Context",
-            widgets: [{
-              textParagraph: {
-                text: context || "No additional context"
-              }
-            }]
-          },
-          {
-            widgets: [{
-              decoratedText: {
-                topLabel: "⚠️ Urgent - Customer Waiting",
-                text: "Respond within 45 seconds",
-                startIcon: {
-                  knownIcon: "CLOCK"
+            header: "Customer Information",
+            widgets: [
+              {
+                decoratedText: {
+                  topLabel: "Question",
+                  text: question
+                }
+              },
+              {
+                decoratedText: {
+                  topLabel: "Package Code",
+                  text: pkg_code2 || 'N/A'
+                }
+              },
+              {
+                decoratedText: {
+                  topLabel: "Vacation ID",
+                  text: vac_id || 'N/A'
+                }
+              },
+              {
+                decoratedText: {
+                  topLabel: "Context",
+                  text: context || 'No additional context'
                 }
               }
-            }]
+            ]
+          },
+          {
+            header: "📞 Quick Transfer",
+            widgets: [
+              {
+                buttonList: {
+                  buttons: [{
+                    text: `Transfer to Customer Service (${DEFAULT_CS_NUMBER})`,
+                    onClick: {
+                      action: {
+                        function: "transferToCS",
+                        parameters: [{
+                          key: "question_id",
+                          value: questionId
+                        }]
+                      }
+                    }
+                  }]
+                }
+              }
+            ]
+          },
+          {
+            header: "🔢 Or Transfer to Custom Number",
+            collapsible: true,
+            widgets: [
+              {
+                textInput: {
+                  name: "custom_transfer_number",
+                  label: "Enter transfer number",
+                  type: "SINGLE_LINE",
+                  hintText: "+18189925199"
+                }
+              },
+              {
+                textParagraph: {
+                  text: "<font color=\"#666666\"><i>Format: +1XXXXXXXXXX (e.g., +18189925100)</i></font>"
+                }
+              },
+              {
+                buttonList: {
+                  buttons: [{
+                    text: "Transfer to This Number",
+                    onClick: {
+                      action: {
+                        function: "transferCustom",
+                        parameters: [{
+                          key: "question_id",
+                          value: questionId
+                        }]
+                      }
+                    }
+                  }]
+                }
+              }
+            ]
+          },
+          {
+            header: "💬 Or Send Text Response",
+            collapsible: true,
+            widgets: [
+              {
+                textInput: {
+                  label: "Your Response",
+                  type: "MULTIPLE_LINE",
+                  name: "response_text",
+                  hintText: "Type your answer to the customer..."
+                }
+              },
+              {
+                textInput: {
+                  name: "user_name",
+                  label: "Your Name",
+                  type: "SINGLE_LINE",
+                  hintText: "e.g., Nick"
+                }
+              },
+              {
+                buttonList: {
+                  buttons: [{
+                    text: "Send Response",
+                    onClick: {
+                      action: {
+                        function: "sendResponse",
+                        parameters: [{
+                          key: "question_id",
+                          value: questionId
+                        }]
+                      }
+                    }
+                  }]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }]
+  };
+}
+
+// Create closed question card
+function createClosedCard(questionData, questionId, respondedBy, actionTaken) {
+  const {
+    question,
+    customer_name,
+    customer_phone
+  } = questionData;
+
+  const now = new Date();
+  const timeStr = now.toLocaleTimeString('en-US', {
+    timeZone: 'America/Los_Angeles',
+    hour: '2-digit',
+    minute: '2-digit'
+  }) + ' PST';
+
+  return {
+    cardsV2: [{
+      cardId: `question_${questionId}`,
+      card: {
+        header: {
+          title: "✅ Question Resolved",
+          subtitle: `Handled by ${respondedBy}`
+        },
+        sections: [
+          {
+            widgets: [
+              {
+                decoratedText: {
+                  topLabel: "Question",
+                  text: question
+                }
+              },
+              {
+                decoratedText: {
+                  topLabel: "Customer",
+                  text: `${customer_name || 'Unknown'} (${customer_phone || 'No phone'})`,
+                  startIcon: { knownIcon: "PERSON" }
+                }
+              },
+              {
+                decoratedText: {
+                  topLabel: "Responded By",
+                  text: respondedBy,
+                  startIcon: { knownIcon: "PERSON" }
+                }
+              },
+              {
+                decoratedText: {
+                  topLabel: "Action Taken",
+                  text: actionTaken,
+                  startIcon: { knownIcon: "PHONE" }
+                }
+              },
+              {
+                decoratedText: {
+                  topLabel: "Time",
+                  text: timeStr,
+                  startIcon: { knownIcon: "CLOCK" }
+                }
+              }
+            ]
           },
           {
             widgets: [{
-              buttonList: {
-                buttons: [{
-                  text: "📝 Respond to Customer",
-                  onClick: {
-                    action: {
-                      function: "openResponseDialog",
-                      parameters: [{
-                        key: "question_id",
-                        value: questionId
-                      }, {
-                        key: "question",
-                        value: question
-                      }]
-                    }
-                  }
-                }]
+              textParagraph: {
+                text: "<font color=\"#34A853\">✓ This question has been handled. Card is now closed.</font>"
               }
             }]
           }
@@ -115,17 +272,61 @@ app.post('/api/human-assistance/ask', async (req, res) => {
       }
     }]
   };
+}
+
+/**
+ * Endpoint 1: Agent posts question to Google Chat
+ * Called by Retell agent when it needs help
+ * WAITS for team response before returning (blocking call)
+ */
+app.post('/api/human-assistance/ask', async (req, res) => {
+  const {
+    question,
+    customer_name,
+    customer_phone,
+    call_id,
+    context,
+    vac_id,
+    pkg_code2
+  } = req.body;
+
+  // Generate unique ID for this question
+  const questionId = generateQuestionId();
+
+  // Store question with pending status
+  const questionData = {
+    question,
+    customer_name,
+    customer_phone,
+    call_id,
+    context,
+    vac_id,
+    pkg_code2,
+    status: 'pending',
+    asked_at: new Date(),
+    response: null,
+    transfer_requested: false,
+    transfer_number: null
+  };
+
+  pendingQuestions.set(questionId, questionData);
+
+  // Create response URL for fallback web form
+  const responseUrl = `https://retell-human-assistance-production.up.railway.app/respond.html?id=${questionId}&q=${encodeURIComponent(question)}`;
+
+  // Create interactive card
+  const cardMessage = createQuestionCard(questionData, questionId, responseUrl);
 
   // Post to Google Chat
   try {
-    const response = await fetch(GOOGLE_CHAT_WEBHOOK, {
+    const chatResponse = await fetch(GOOGLE_CHAT_WEBHOOK, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(chatMessage)
+      body: JSON.stringify(cardMessage)
     });
 
-    if (!response.ok) {
-      console.error('Failed to post to Google Chat:', await response.text());
+    if (!chatResponse.ok) {
+      console.error('Failed to post to Google Chat:', await chatResponse.text());
     } else {
       console.log(`✅ Question ${questionId} posted to Google Chat`);
     }
@@ -133,74 +334,386 @@ app.post('/api/human-assistance/ask', async (req, res) => {
     console.error('Error posting to Google Chat:', error);
   }
 
-  // Return immediately to agent with question ID
-  res.json({
-    success: true,
+  // WAIT for team response (blocking)
+  const startTime = Date.now();
+  const checkInterval = 500; // Check every 500ms
+
+  console.log(`⏳ Waiting for team response to ${questionId}...`);
+
+  while (Date.now() - startTime < RESPONSE_TIMEOUT_MS) {
+    const currentQuestion = pendingQuestions.get(questionId);
+
+    // Check if response received (either text or transfer)
+    if (currentQuestion && currentQuestion.status === 'answered') {
+      const responseTime = Date.now() - currentQuestion.asked_at.getTime();
+      console.log(`✅ Response received for ${questionId} in ${responseTime}ms`);
+
+      // Clean up after 60 seconds
+      setTimeout(() => pendingQuestions.delete(questionId), 60000);
+
+      // Return response to agent
+      return res.json({
+        success: true,
+        question_id: questionId,
+        message: currentQuestion.transfer_requested ? "Transfer initiated" : "Team response received",
+        response: currentQuestion.response,
+        responded_by: currentQuestion.responded_by,
+        response_time_ms: responseTime,
+        transfer_requested: currentQuestion.transfer_requested || false,
+        transfer_number: currentQuestion.transfer_number || null
+      });
+    }
+
+    // Wait before checking again
+    await new Promise(resolve => setTimeout(resolve, checkInterval));
+  }
+
+  // Timeout - no response received
+  const timeoutQuestion = pendingQuestions.get(questionId);
+  if (timeoutQuestion) {
+    timeoutQuestion.status = 'timeout';
+  }
+
+  console.log(`⏱️ Timeout for question ${questionId} - no response received`);
+
+  return res.json({
+    success: false,
     question_id: questionId,
-    message: "Question posted to team. Checking for response..."
+    message: "No response received from team within timeout period",
+    timeout: true,
+    transfer_requested: false,
+    transfer_number: null
   });
 });
 
 /**
- * Endpoint 2: Agent polls for response
- * Called by Retell agent to check if team has responded
+ * Endpoint: Handle Google Chat card interactions
+ * Called when user clicks buttons in the card
  */
-app.get('/api/human-assistance/poll/:questionId', async (req, res) => {
-  const { questionId } = req.params;
-  const startTime = Date.now();
+app.post('/api/google-chat/interaction', async (req, res) => {
+  const event = req.body;
 
-  console.log(`📡 Polling started for question ${questionId}`);
+  console.log('📬 Received Google Chat event');
 
-  // Poll for up to 40 seconds (leave buffer before agent timeout)
-  const pollInterval = setInterval(async () => {
-    const question = pendingQuestions.get(questionId);
+  // Extract function and parameters
+  const invokedFunction = event.common?.invokedFunction || event.action?.actionMethodName;
+  const parameters = event.common?.parameters || {};
+  const formInputs = event.common?.formInputs || event.action?.formInputs || {};
+  const userName = event.user?.displayName || 'Team Member';
 
-    if (!question) {
-      clearInterval(pollInterval);
-      console.log(`❌ Question ${questionId} not found`);
+  console.log('🔍 Invoked function:', invokedFunction);
+
+  // Extract question ID
+  let questionId;
+  if (event.common?.parameters) {
+    questionId = event.common.parameters.question_id;
+  } else if (event.action?.parameters) {
+    questionId = event.action.parameters.find(p => p.key === 'question_id')?.value;
+  }
+
+  if (!questionId) {
+    return res.json({
+      actionResponse: {
+        type: "DIALOG",
+        dialogAction: {
+          dialog: {
+            body: {
+              sections: [{
+                widgets: [{
+                  textParagraph: {
+                    text: "❌ Error: Question ID not found"
+                  }
+                }]
+              }]
+            }
+          }
+        }
+      }
+    });
+  }
+
+  // Get question
+  const question = pendingQuestions.get(questionId);
+
+  if (!question) {
+    return res.json({
+      actionResponse: {
+        type: "DIALOG",
+        dialogAction: {
+          dialog: {
+            body: {
+              header: { title: "⚠️ Not Found" },
+              sections: [{
+                widgets: [{
+                  textParagraph: {
+                    text: "Question not found. It may have timed out or been deleted."
+                  }
+                }]
+              }]
+            }
+          }
+        }
+      }
+    });
+  }
+
+  // Check if already answered
+  if (question.status === 'answered') {
+    return res.json({
+      actionResponse: {
+        type: "DIALOG",
+        dialogAction: {
+          dialog: {
+            body: {
+              header: { title: "⚠️ Already Answered" },
+              sections: [{
+                widgets: [{
+                  textParagraph: {
+                    text: `This question has already been answered by ${question.responded_by}.`
+                  }
+                }]
+              }]
+            }
+          }
+        }
+      }
+    });
+  }
+
+  // Handle quick transfer to CS
+  if (invokedFunction === 'transferToCS') {
+    console.log(`📞 Transferring to CS for question ${questionId}`);
+
+    // Mark as answered
+    question.status = 'answered';
+    question.response = "I'm going to connect you with our customer service team now.";
+    question.transfer_requested = true;
+    question.transfer_number = DEFAULT_CS_NUMBER;
+    question.responded_by = userName;
+    question.responded_at = new Date();
+
+    const responseTime = Math.round((question.responded_at - question.asked_at) / 1000);
+    console.log(`✅ Transfer to CS initiated by ${userName} in ${responseTime}s`);
+
+    // Send confirmation
+    try {
+      const confirmMessage = {
+        text: `✅ *Transfer Initiated*\n\n` +
+              `Question: "${question.question}"\n` +
+              `Customer: ${question.customer_name || 'Unknown'}\n` +
+              `Transferred to: Customer Service (${DEFAULT_CS_NUMBER})\n` +
+              `By: ${userName}\n` +
+              `Response time: ${responseTime} seconds`
+      };
+
+      await fetch(GOOGLE_CHAT_WEBHOOK, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(confirmMessage)
+      });
+    } catch (error) {
+      console.error('Error sending confirmation:', error);
+    }
+
+    // Return updated card (closed state)
+    return res.json({
+      renderActions: {
+        action: {
+          navigations: [{
+            updateCard: createClosedCard(
+              question,
+              questionId,
+              userName,
+              `Transferred to CS (${DEFAULT_CS_NUMBER})`
+            )
+          }]
+        }
+      }
+    });
+  }
+
+  // Handle custom number transfer
+  if (invokedFunction === 'transferCustom') {
+    const customNumber = formInputs?.custom_transfer_number?.stringInputs?.value?.[0];
+
+    if (!customNumber) {
       return res.json({
-        success: false,
-        error: "Question not found"
+        actionResponse: {
+          type: "DIALOG",
+          dialogAction: {
+            dialog: {
+              body: {
+                header: { title: "❌ Missing Number" },
+                sections: [{
+                  widgets: [{
+                    textParagraph: {
+                      text: "Please enter a transfer number before clicking 'Transfer to This Number'."
+                    }
+                  }]
+                }]
+              }
+            }
+          }
+        }
       });
     }
 
-    // Check if response received
-    if (question.status === 'answered' && question.response) {
-      clearInterval(pollInterval);
-      const responseTime = Date.now() - question.asked_at.getTime();
-      console.log(`✅ Response received for ${questionId} in ${responseTime}ms`);
-
-      // Clean up after sending response
-      setTimeout(() => pendingQuestions.delete(questionId), 60000);
-
+    // Validate number
+    const validation = validatePhoneNumber(customNumber);
+    if (!validation.valid) {
       return res.json({
-        success: true,
-        has_response: true,
-        response: question.response,
-        responded_by: question.responded_by,
-        response_time_ms: responseTime
+        actionResponse: {
+          type: "DIALOG",
+          dialogAction: {
+            dialog: {
+              body: {
+                header: { title: "❌ Invalid Phone Number" },
+                sections: [{
+                  widgets: [{
+                    textParagraph: {
+                      text: validation.error
+                    }
+                  }]
+                }]
+              }
+            }
+          }
+        }
       });
     }
 
-    // Check timeout
-    if (Date.now() - startTime > RESPONSE_TIMEOUT_MS) {
-      clearInterval(pollInterval);
-      question.status = 'timeout';
-      console.log(`⏱️ Timeout for question ${questionId}`);
+    console.log(`📞 Transferring to ${customNumber} for question ${questionId}`);
 
+    // Mark as answered
+    question.status = 'answered';
+    question.response = "I'm going to connect you with our team now.";
+    question.transfer_requested = true;
+    question.transfer_number = customNumber;
+    question.responded_by = userName;
+    question.responded_at = new Date();
+
+    const responseTime = Math.round((question.responded_at - question.asked_at) / 1000);
+    console.log(`✅ Custom transfer initiated by ${userName} in ${responseTime}s`);
+
+    // Send confirmation
+    try {
+      const confirmMessage = {
+        text: `✅ *Transfer Initiated*\n\n` +
+              `Question: "${question.question}"\n` +
+              `Customer: ${question.customer_name || 'Unknown'}\n` +
+              `Transferred to: ${customNumber}\n` +
+              `By: ${userName}\n` +
+              `Response time: ${responseTime} seconds`
+      };
+
+      await fetch(GOOGLE_CHAT_WEBHOOK, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(confirmMessage)
+      });
+    } catch (error) {
+      console.error('Error sending confirmation:', error);
+    }
+
+    // Return updated card (closed state)
+    return res.json({
+      renderActions: {
+        action: {
+          navigations: [{
+            updateCard: createClosedCard(
+              question,
+              questionId,
+              userName,
+              `Transferred to ${customNumber}`
+            )
+          }]
+        }
+      }
+    });
+  }
+
+  // Handle text response
+  if (invokedFunction === 'sendResponse') {
+    const responseText = formInputs?.response_text?.stringInputs?.value?.[0];
+    const responderName = formInputs?.user_name?.stringInputs?.value?.[0] || userName;
+
+    if (!responseText || responseText.trim().length === 0) {
       return res.json({
-        success: true,
-        has_response: false,
-        timeout: true,
-        message: "No response received within timeout period"
+        actionResponse: {
+          type: "DIALOG",
+          dialogAction: {
+            dialog: {
+              body: {
+                header: { title: "❌ Empty Response" },
+                sections: [{
+                  widgets: [{
+                    textParagraph: {
+                      text: "Please enter a response before sending."
+                    }
+                  }]
+                }]
+              }
+            }
+          }
+        }
       });
     }
-  }, 1000); // Check every second
+
+    console.log(`📨 Sending text response for question ${questionId}`);
+
+    // Mark as answered
+    question.status = 'answered';
+    question.response = responseText;
+    question.transfer_requested = false;
+    question.transfer_number = null;
+    question.responded_by = responderName;
+    question.responded_at = new Date();
+
+    const responseTime = Math.round((question.responded_at - question.asked_at) / 1000);
+    console.log(`✅ Text response sent by ${responderName} in ${responseTime}s`);
+
+    // Send confirmation
+    try {
+      const confirmMessage = {
+        text: `✅ *Response Sent to Customer*\n\n` +
+              `Question: "${question.question}"\n` +
+              `Your Response: "${responseText}"\n` +
+              `Responded by: ${responderName}\n` +
+              `Response time: ${responseTime} seconds`
+      };
+
+      await fetch(GOOGLE_CHAT_WEBHOOK, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(confirmMessage)
+      });
+    } catch (error) {
+      console.error('Error sending confirmation:', error);
+    }
+
+    // Return updated card (closed state)
+    return res.json({
+      renderActions: {
+        action: {
+          navigations: [{
+            updateCard: createClosedCard(
+              question,
+              questionId,
+              responderName,
+              `Response: "${responseText.substring(0, 50)}${responseText.length > 50 ? '...' : ''}"`
+            )
+          }]
+        }
+      }
+    });
+  }
+
+  // Default response for unhandled events
+  res.json({});
 });
 
 /**
- * Endpoint 3: Receive response from team member
- * Called manually or via automation when team responds
+ * Endpoint: Receive response from web form (fallback)
  */
 app.post('/api/human-assistance/respond', async (req, res) => {
   const { question_id, response_text, user_name } = req.body;
@@ -226,28 +739,11 @@ app.post('/api/human-assistance/respond', async (req, res) => {
   question.response = response_text;
   question.responded_by = user_name || 'Team Member';
   question.responded_at = new Date();
+  question.transfer_requested = false;
+  question.transfer_number = null;
 
   const responseTime = Math.round((question.responded_at - question.asked_at) / 1000);
   console.log(`✅ Response recorded for ${question_id} by ${user_name} in ${responseTime}s`);
-
-  // Send confirmation back to Google Chat
-  const confirmMessage = {
-    text: `✅ *Response Sent to Customer*\n\n` +
-          `Question: "${question.question}"\n` +
-          `Your Response: "${response_text}"\n` +
-          `Responded by: ${user_name || 'Team Member'}\n` +
-          `Response time: ${responseTime} seconds`
-  };
-
-  try {
-    await fetch(GOOGLE_CHAT_WEBHOOK, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(confirmMessage)
-    });
-  } catch (error) {
-    console.error('Error sending confirmation:', error);
-  }
 
   res.json({
     success: true,
@@ -256,7 +752,7 @@ app.post('/api/human-assistance/respond', async (req, res) => {
 });
 
 /**
- * Endpoint 4: List pending questions (for monitoring)
+ * Endpoint: List pending questions
  */
 app.get('/api/human-assistance/pending', (req, res) => {
   const pending = Array.from(pendingQuestions.entries())
@@ -275,219 +771,6 @@ app.get('/api/human-assistance/pending', (req, res) => {
 });
 
 /**
- * Endpoint 5: Handle Google Chat card interactions
- * Called when user clicks the "Respond to Customer" button
- */
-app.post('/api/google-chat/interaction', async (req, res) => {
-  const event = req.body;
-
-  console.log('📬 Received Google Chat event:', JSON.stringify(event, null, 2));
-
-  // Send event to webhook for debugging
-  try {
-    await fetch(GOOGLE_CHAT_WEBHOOK, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: `🔍 DEBUG - Received event:\n\`\`\`\n${JSON.stringify(event, null, 2).substring(0, 1000)}\n\`\`\``
-      })
-    });
-  } catch (err) {
-    console.error('Debug post failed:', err);
-  }
-
-  // Handle different event types
-  // Google Chat sends events with common.invokedFunction for card button clicks
-  const invokedFunction = event.common?.invokedFunction || event.action?.actionMethodName;
-  const parameters = event.common?.parameters || event.action?.parameters || {};
-
-  console.log('🔍 Invoked function:', invokedFunction);
-  console.log('🔍 Parameters:', parameters);
-
-  // Handle opening the response dialog
-  if (invokedFunction === 'openResponseDialog') {
-    // Extract parameters from either format
-    let questionId, question;
-
-    if (event.common?.parameters) {
-      // New format: parameters is an object
-      questionId = event.common.parameters.question_id;
-      question = event.common.parameters.question;
-    } else if (event.action?.parameters) {
-      // Old format: parameters is an array
-      questionId = event.action.parameters.find(p => p.key === 'question_id')?.value;
-      question = event.action.parameters.find(p => p.key === 'question')?.value;
-    }
-
-    console.log('📝 Opening dialog for question:', questionId);
-
-    // Return dialog card
-    return res.json({
-        actionResponse: {
-          type: 'DIALOG',
-          dialogAction: {
-            dialog: {
-              body: {
-                sections: [{
-                  header: "Respond to Customer Question",
-                  widgets: [
-                    {
-                      textParagraph: {
-                        text: `<b>Question:</b> ${question}`
-                      }
-                    },
-                    {
-                      textInput: {
-                        name: "response_text",
-                        label: "Your Response",
-                        type: "MULTIPLE_LINE",
-                        hintText: "Type your answer here. The agent will speak this to the customer."
-                      }
-                    },
-                    {
-                      textInput: {
-                        name: "user_name",
-                        label: "Your Name",
-                        type: "SINGLE_LINE",
-                        hintText: "e.g., Mike (Customer Service)"
-                      }
-                    },
-                    {
-                      buttonList: {
-                        buttons: [{
-                          text: "Send Response",
-                          onClick: {
-                            action: {
-                              function: "submitResponse",
-                              parameters: [{
-                                key: "question_id",
-                                value: questionId
-                              }]
-                            }
-                          }
-                        }]
-                      }
-                    }
-                  ]
-                }]
-              }
-            }
-          }
-        }
-      });
-  }
-
-  // Handle form submission
-  if (invokedFunction === 'submitResponse') {
-    // Extract parameters from either format
-    let questionId, responseText, userName;
-
-    if (event.common?.parameters) {
-      // New format
-      questionId = event.common.parameters.question_id;
-      responseText = event.common.formInputs?.response_text?.stringInputs?.value?.[0];
-      userName = event.common.formInputs?.user_name?.stringInputs?.value?.[0];
-    } else if (event.action) {
-      // Old format
-      questionId = event.action.parameters.find(p => p.key === 'question_id')?.value;
-      responseText = event.action.formInputs?.response_text?.stringInputs?.value?.[0];
-      userName = event.action.formInputs?.user_name?.stringInputs?.value?.[0];
-    }
-
-    console.log('📨 Submitting response for question:', questionId);
-
-    if (!responseText || !userName) {
-      return res.json({
-        actionResponse: {
-          type: 'DIALOG',
-          dialogAction: {
-            actionStatus: {
-              statusCode: 'INVALID_ARGUMENT',
-              userFacingMessage: 'Please fill in both your response and your name.'
-            }
-          }
-        }
-      });
-    }
-
-    // Save the response
-    const question = pendingQuestions.get(questionId);
-
-    if (!question) {
-      return res.json({
-        actionResponse: {
-          type: 'DIALOG',
-          dialogAction: {
-            actionStatus: {
-              statusCode: 'NOT_FOUND',
-              userFacingMessage: 'Question not found or already answered.'
-            }
-          }
-        }
-      });
-    }
-
-    if (question.status === 'answered') {
-      return res.json({
-        actionResponse: {
-          type: 'DIALOG',
-          dialogAction: {
-            actionStatus: {
-              statusCode: 'ALREADY_EXISTS',
-              userFacingMessage: 'This question has already been answered.'
-            }
-          }
-        }
-      });
-    }
-
-    // Update question with response
-    question.status = 'answered';
-    question.response = responseText;
-    question.responded_by = userName;
-    question.responded_at = new Date();
-
-    const responseTime = Math.round((question.responded_at - question.asked_at) / 1000);
-    console.log(`✅ Response recorded for ${questionId} by ${userName} in ${responseTime}s`);
-
-    // Send confirmation back to Google Chat
-    const confirmMessage = {
-      text: `✅ *Response Sent to Customer*\n\n` +
-            `Question: "${question.question}"\n` +
-            `Your Response: "${responseText}"\n` +
-            `Responded by: ${userName}\n` +
-            `Response time: ${responseTime} seconds`
-    };
-
-    try {
-      await fetch(GOOGLE_CHAT_WEBHOOK, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(confirmMessage)
-      });
-    } catch (error) {
-      console.error('Error sending confirmation:', error);
-    }
-
-    // Return success
-    return res.json({
-      actionResponse: {
-        type: 'DIALOG',
-        dialogAction: {
-          actionStatus: {
-            statusCode: 'OK',
-            userFacingMessage: `✅ Response sent! The agent will relay your answer to ${question.customer_name || 'the customer'}.`
-          }
-        }
-      }
-    });
-  }
-
-  // Default response for unhandled events
-  res.json({});
-});
-
-/**
  * Health check
  */
 app.get('/health', (req, res) => {
@@ -495,7 +778,8 @@ app.get('/health', (req, res) => {
     status: 'healthy',
     pending_questions: pendingQuestions.size,
     uptime_seconds: Math.round(process.uptime()),
-    google_chat_configured: !!GOOGLE_CHAT_WEBHOOK
+    google_chat_configured: !!GOOGLE_CHAT_WEBHOOK,
+    default_cs_number: DEFAULT_CS_NUMBER
   });
 });
 
@@ -514,15 +798,21 @@ setInterval(() => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`\n🚀 Human Assistance API listening on port ${PORT}`);
+  console.log(`\n🚀 Human Assistance API with Transfer Support listening on port ${PORT}`);
   console.log(`📱 Google Chat webhook: ${GOOGLE_CHAT_WEBHOOK ? '✅ Configured' : '❌ Not set'}`);
+  console.log(`📞 Default CS Number: ${DEFAULT_CS_NUMBER}`);
   console.log(`\nEndpoints:`);
   console.log(`  POST /api/human-assistance/ask - Agent requests help`);
-  console.log(`  GET  /api/human-assistance/poll/:id - Agent polls for response`);
-  console.log(`  POST /api/human-assistance/respond - Team sends response (API)`);
-  console.log(`  POST /api/google-chat/interaction - Google Chat button handler`);
+  console.log(`  POST /api/google-chat/interaction - Handle card interactions (transfers & responses)`);
+  console.log(`  POST /api/human-assistance/respond - Team sends response (web form fallback)`);
   console.log(`  GET  /api/human-assistance/pending - View pending questions`);
   console.log(`  GET  /health - Health check\n`);
+  console.log(`Features:`);
+  console.log(`  ✅ Quick transfer to CS (${DEFAULT_CS_NUMBER})`);
+  console.log(`  ✅ Custom transfer number input`);
+  console.log(`  ✅ Text response option`);
+  console.log(`  ✅ Duplicate response prevention`);
+  console.log(`  ✅ Real-time card updates\n`);
 });
 
 module.exports = app;
